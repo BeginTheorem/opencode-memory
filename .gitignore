@@ -1,0 +1,37 @@
+# Зависимости
+node_modules/
+.venv/
+pyproject.toml.bak
+
+# Сборка
+dist/
+build/
+*.tsbuildinfo
+
+# Рантайм и состояние
+*.db
+*.db-wal
+*.db-shm
+index.db
+state/
+health.json
+*.log
+
+# Локальные секреты и окружение
+.env
+.env.*
+!.env.example
+auth.json
+
+# Локальный конфиг проекта: у каждого свои MCP-серверы и пути
+opencode.jsonc
+
+# Редакторы и ОС
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# Песочница для замеров
+/tmp/
+bench-out/
