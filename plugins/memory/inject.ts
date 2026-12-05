@@ -170,3 +170,70 @@ export function dedupeBullets(text: string): string {
     })
     .join("\n")
 }
+
+/**
+ * Гейт: стоит ли вставлять найденный блок в контекст.
+ *
+ * Замер (2026-12-05, 169 кейсов из живой истории; метку «полезен ли блок» ставил
+ * платный decision-модель pplx-decider-v1.2, а не человек и не словарь):
+ *
+ *   правило                     precision   recall   объём блоков
+ *   вставлять всё                 0.724      1.000    1.000
+ *   top >= 0.08                   0.83       0.876    0.788
+ *   top >= 0.10                   0.86       0.836    0.72
+ *
+ * Почему ИЛИ, а не порог по косинусу: слабый top-score ещё не значит «мимо».
+ * «А где вторая?» даёт top=0.026, но термины запроса есть в блоке —
+ * это настоящий ответ, и порог его терял. Покрытие терминов ловит такие
+ * случаи, не требуя словаря.
+ *
+ * Гейт не перечисляет «пустые» слова: пустой императив («делай») не проходит
+ * потому, что его единственный термин либо в стоп-словах, либо не покрыт
+ * блоком, а top-score при этом низок. Оба числа уже посчитаны поиском, так
+ * что гейт стоит ноль миллисекунд.
+ *
+ * `topScore === null` — реранкер не сработал (нет сети/ключа/таймаут). Тогда
+ * решаем только по покрытию: молча терять память из-за сети нельзя.
+ */
+const INJECT_TOP = Number(process.env.MEMORY_INJECT_TOP || 0.08)
+const INJECT_COVERAGE = Number(process.env.MEMORY_INJECT_COVERAGE || 0.4)
+
+export interface GateInput {
+  /** Оценка лучшего кандидата у реранкера; null — реранкер недоступен. */
+  topScore: number | null
+  /** Доля терминов запроса, найденных в блоке (0…1). */
+  coverageRatio: number
+  /** Порог оценки; по умолчанию MEMORY_INJECT_TOP (0.08). Нужен тесту. */
+  top?: number
+  /** Порог покрытия; по умолчанию MEMORY_INJECT_COVERAGE (0.4). Нужен тесту. */
+  coverageMin?: number
+}
+
+export function shouldInject(input: GateInput): boolean {
+  const minTop = input.top ?? INJECT_TOP
+  const minCoverage = input.coverageMin ?? INJECT_COVERAGE
+  if (input.topScore === null) return input.coverageRatio >= minCoverage
+  return input.topScore >= minTop || input.coverageRatio >= minCoverage
+}
+
+/**
+ * Доля терминов запроса, встречающихся в тексте блока. Ровно та же логика,
+ * что у `coverage` в search.ts: точное совпадение или префикс для терминов от
+ * 4 букв. Считается по готовому тексту блока, а не по отдельным фактам: в
+ * контекст уезжает именно он.
+ */
+export function blockCoverage(terms: string[], text: string): number {
+  if (terms.length === 0) return 0
+  const lowered = text.toLowerCase().replace(/ё/g, "е")
+  const tokens = new Set(lowered.match(/[\p{L}\p{N}_-]+/gu) ?? [])
+  let matched = 0
+  for (const term of terms) {
+    for (const token of tokens) {
+      if (token === term || (term.length >= 4 && token.startsWith(term))) {
+        matched++
+        break
+      }
+    }
+  }
+  return matched / terms.length
+}

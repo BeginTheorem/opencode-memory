@@ -12,18 +12,19 @@
  */
 
 import { Plugin } from "@opencode/plugin"
+import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { checkpoint, type Db } from "./db.ts"
 import { centerVectors, embedQueryChunks, loadVectors, saveVector, MODEL_NAME, PROVIDER_NAME } from "./embeddings.ts"
 import { insertFact, markSuperseded, touchUsage, viewFact, countFacts, countsByKind } from "./facts.ts"
 import { openMemory } from "./schema.ts"
-import { search, searchReranked, type Hit } from "./search.ts"
+import { normalize, search, searchReranked, type Hit, type SearchResult } from "./search.ts"
 import { snippet } from "./text.ts"
 import { archiveSegment, captureTurnSignals } from "./capture.ts"
 import { describeExpansion, entitiesOf, expand } from "./graph.ts"
 import { runMaintenance, verifyStore } from "./maintain.ts"
-import { buildFactsBlock, buildSnapshot, budgetFor, contextNote, dedupeBullets, isHarnessMessage, isTrivial, wrap, type IndexSnapshot } from "./inject.ts"
+import { buildFactsBlock, buildSnapshot, budgetFor, blockCoverage, contextNote, dedupeBullets, isHarnessMessage, isTrivial, shouldInject, wrap, type IndexSnapshot } from "./inject.ts"
 
 export interface MemoryOptions {
   /** Каталог стора (в нём лежит memory.db). По умолчанию ~/.local/share/opencode/memory */
@@ -83,6 +84,37 @@ export default Plugin.define({
     const memoryKey = () => MEMORY_KEY_PREFIX + Date.now().toString(36).padStart(9, "0")
     // Снимок на сессию: пересборка на каждом ходу убила бы prompt-cache.
     const snapshots = new Map<string, IndexSnapshot>()
+    // Уже вставленные блоки: тот же текст второй раз не платим.
+    const injectedBlocks = new Set<string>()
+    const JOURNAL_LIMIT = 4 * 1024 * 1024
+
+    /** Короткий хеш текста блока: дедуп по содержимому, а не по длине. */
+    function hashText(text: string): string {
+      let h = 2166136261
+      for (let i = 0; i < text.length; i++) {
+        h ^= text.charCodeAt(i)
+        h = Math.imul(h, 16777619)
+      }
+      return (h >>> 0).toString(36)
+    }
+
+    /**
+     * Журнал решений: без него следующий аудит опять восстанавливал бы блоки из
+     * system-сообщений, а 163 из 183 записей к тому моменту удалены. Пишется
+     * после каждого вопроса, одна строка; ошибка журнала ход не роняет.
+     */
+    function journal(entry: Record<string, unknown>): void {
+      try {
+        const file = path.join(root, "state", "injections.jsonl")
+        fs.mkdirSync(path.dirname(file), { recursive: true })
+        if (fs.existsSync(file) && fs.statSync(file).size > JOURNAL_LIMIT) {
+          fs.renameSync(file, file + ".1")
+        }
+        fs.appendFileSync(file, JSON.stringify(entry) + "\n")
+      } catch {
+        // журнал — диагностика, а не условие работы
+      }
+    }
 
     async function ensureDb(): Promise<Db> {
       if (!db) db = await openMemory(root)
@@ -137,7 +169,7 @@ export default Plugin.define({
      * гасим только на этот запрос, иначе один длинный промпт отключил бы
      * семантику для всех следующих коротких вопросов.
      */
-    async function find(query: string, limit: number): Promise<{ hits: Hit[]; terms: string[]; strategy: string }> {
+    async function find(query: string, limit: number): Promise<SearchResult & { rerank?: { top: number | null; second: number | null; fallback: boolean } }> {
       const handle = await ensureDb()
       const lexical = search(handle, query, limit)
       const cached = vectors(handle, signatureOf(handle))
@@ -252,11 +284,47 @@ export default Plugin.define({
             if (!text || isTrivial(text) || isHarnessMessage(text)) return
             if (!event.sessionID) return
 
+            // Ни одного содержательного термина («Что?», «….») — искать нечего,
+            // и плотный канал не должен подсовывать «ближайшее».
+            if (normalize(text).length === 0) {
+              journal({ at: new Date().toISOString(), session: event.sessionID.slice(0, 16), prompt: text.length, terms: 0, inject: false, reason: "no_terms", chars: 0 })
+              return
+            }
+
             const handle = await ensureDb()
             const budget = budgetFor(undefined)
             const found = await find(text, 6)
             const block = buildFactsBlock(found.hits, found.terms, budget.facts)
             if (!block.text) return
+
+            // Гейт: пустая лексика, слабая оценка и повтор уже вставленного
+            // блока — три случая, когда контекст не нужен. Решение принимается
+            // по числам, которые поиск уже посчитал, и стоит ноль.
+            const coverage = blockCoverage(found.terms, block.text)
+            const top = found.rerank && !found.rerank.fallback ? found.rerank.top : null
+            const hash = hashText(block.text)
+            const dupKey = `${event.sessionID}\u0000${hash}`
+            const duplicate = injectedBlocks.has(dupKey)
+            const inject = !duplicate && shouldInject({ topScore: top, coverageRatio: coverage })
+            const entry = {
+              at: new Date().toISOString(),
+              session: event.sessionID.slice(0, 16),
+              prompt: text.length,
+              terms: found.terms.length,
+              coverage: Number(coverage.toFixed(2)),
+              top: top === null ? null : Number(top.toFixed(4)),
+              second: found.rerank?.second == null ? null : Number(found.rerank.second.toFixed(4)),
+              duplicate,
+              chars: block.text.length,
+              ids: found.hits.map((hit) => hit.id),
+            }
+            if (!inject) {
+              journal({ ...entry, inject: false, reason: duplicate ? "duplicate" : "weak" })
+              return
+            }
+            if (injectedBlocks.size > 2000) injectedBlocks.clear()
+            injectedBlocks.add(dupKey)
+            journal({ ...entry, inject: true, reason: "ok" })
 
             const key = memoryKey()
             await ctx.session.instructions.entry.put({

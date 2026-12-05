@@ -196,7 +196,7 @@ function boundedLift(hits: Hit[]): Hit[] {
 }
 
 /** Сколько различных терминов запроса реально присутствует в тексте (с учётом словоформ). */
-function coverage(hit: Hit, terms: string[]): number {
+export function coverage(hit: Hit, terms: string[]): number {
   const lowered = hit.body.toLowerCase().replace(/ё/g, "е")
   const tokens = new Set(lowered.match(/[\p{L}\p{N}_-]+/gu) ?? [])
   let n = 0
@@ -360,10 +360,10 @@ export async function searchReranked(
   query: string,
   limit: number,
   options: HybridOptions,
-): Promise<SearchResult & { rerank: { scored: number; fallback: boolean; ms: number; pool: number } }> {
+): Promise<SearchResult & { rerank: { scored: number; fallback: boolean; ms: number; pool: number; top: number | null; second: number | null } }> {
   const wide = gather(db, query, options, RERANK_CANDIDATES, RERANK_CANDIDATES)
   if (wide.hits.length === 0) {
-    return { ...wide, rerank: { scored: 0, fallback: true, ms: 0, pool: 0 } }
+    return { ...wide, rerank: { scored: 0, fallback: true, ms: 0, pool: 0, top: null, second: null } }
   }
 
   const candidates = wide.hits.map((hit) => ({ id: hit.id, body: hit.body }))
@@ -383,8 +383,8 @@ export async function searchReranked(
     for (const row of outcome.scores) best.set(row.id, Math.max(best.get(row.id) ?? -Infinity, row.score))
   }
 
-  const ordered = [...best.entries()]
-    .sort((a, b) => b[1] - a[1])
+  const ranked = [...best.entries()].sort((a, b) => b[1] - a[1])
+  const ordered = ranked
     .map(([id]) => byId.get(id))
     .filter((hit): hit is Hit => hit !== undefined)
   for (const hit of wide.hits) if (!best.has(hit.id)) ordered.push(hit)
@@ -397,6 +397,8 @@ export async function searchReranked(
       fallback: worked.length === 0,
       ms: Date.now() - started,
       pool: wide.hits.length,
+      top: ranked[0]?.[1] ?? null,
+      second: ranked[1]?.[1] ?? null,
     },
   }
 }
