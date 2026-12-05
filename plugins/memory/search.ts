@@ -363,7 +363,7 @@ export async function searchReranked(
 ): Promise<SearchResult & { rerank: { scored: number; fallback: boolean; ms: number; pool: number; top: number | null; second: number | null } }> {
   const wide = gather(db, query, options, RERANK_CANDIDATES, RERANK_CANDIDATES)
   if (wide.hits.length === 0) {
-    return { ...wide, rerank: { scored: 0, fallback: true, ms: 0, pool: 0, top: null, second: null } }
+    return { ...wide, rerank: { scored: 0, fallback: true, ms: 0, pool: 0, top: null, second: null, scores: [] } }
   }
 
   const candidates = wide.hits.map((hit) => ({ id: hit.id, body: hit.body }))
@@ -399,6 +399,9 @@ export async function searchReranked(
       pool: wide.hits.length,
       top: ranked[0]?.[1] ?? null,
       second: ranked[1]?.[1] ?? null,
+      // Оценки по каждому кандидату: журналу инжекта они нужны, чтобы видеть,
+      // каким был блок в момент вставки, а не только его лучший факт.
+      scores: ranked.map(([id, score]) => ({ id, score: Number(score.toFixed(4)) })),
     },
   }
 }

@@ -195,24 +195,40 @@ export function dedupeBullets(text: string): string {
  * `topScore === null` — реранкер не сработал (нет сети/ключа/таймаут). Тогда
  * решаем только по покрытию: молча терять память из-за сети нельзя.
  */
-const INJECT_TOP = Number(process.env.MEMORY_INJECT_TOP || 0.08)
-const INJECT_COVERAGE = Number(process.env.MEMORY_INJECT_COVERAGE || 0.4)
+export const INJECT_TOP = Number(process.env.MEMORY_INJECT_TOP || 0.12)
+export const INJECT_COVERAGE = Number(process.env.MEMORY_INJECT_COVERAGE || 0.4)
+/**
+ * Порог покрытия, когда реранкер недоступен. Ниже обычного: сеть упала — это
+ * не повод молча терять память. Замер 2026-12-06: 3 из 53 живых решений шли
+ * без оценки реранкера, и один вопрос по теме («зависит ли i_max/i_0 от i_0»,
+ * покрытие 0.38) был потерян именно из-за порога 0.4.
+ */
+export const INJECT_COVERAGE_NO_RERANK = Number(process.env.MEMORY_INJECT_COVERAGE_NULL || 0.3)
+
+/**
+ * Порог «красного креста»: насколько запрос должен быть похож на пустую
+ * реплику («делай», «продолжай»), чтобы память не инжектилась. 0 — выключить.
+ * Замер и обоснование — в anchors.ts.
+ */
+export const INJECT_ANCHOR = Number(process.env.MEMORY_ANCHOR || 0.5)
 
 export interface GateInput {
   /** Оценка лучшего кандидата у реранкера; null — реранкер недоступен. */
   topScore: number | null
   /** Доля терминов запроса, найденных в блоке (0…1). */
   coverageRatio: number
-  /** Порог оценки; по умолчанию MEMORY_INJECT_TOP (0.08). Нужен тесту. */
+  /** Порог оценки; по умолчанию MEMORY_INJECT_TOP (0.12). Нужен тесту. */
   top?: number
   /** Порог покрытия; по умолчанию MEMORY_INJECT_COVERAGE (0.4). Нужен тесту. */
   coverageMin?: number
+  /** Порог покрытия без реранкера; по умолчанию INJECT_COVERAGE_NO_RERANK. */
+  coverageNull?: number
 }
 
 export function shouldInject(input: GateInput): boolean {
   const minTop = input.top ?? INJECT_TOP
   const minCoverage = input.coverageMin ?? INJECT_COVERAGE
-  if (input.topScore === null) return input.coverageRatio >= minCoverage
+  if (input.topScore === null) return input.coverageRatio >= (input.coverageNull ?? INJECT_COVERAGE_NO_RERANK)
   return input.topScore >= minTop || input.coverageRatio >= minCoverage
 }
 

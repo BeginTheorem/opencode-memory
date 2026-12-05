@@ -16,7 +16,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { checkpoint, type Db } from "./db.ts"
-import { centerVectors, embedQueryChunks, loadVectors, saveVector, MODEL_NAME, PROVIDER_NAME } from "./embeddings.ts"
+import { centerVectors, embedQuery, embedQueryChunks, loadVectors, saveVector, MODEL_NAME, PROVIDER_NAME } from "./embeddings.ts"
 import { insertFact, markSuperseded, touchUsage, viewFact, countFacts, countsByKind } from "./facts.ts"
 import { openMemory } from "./schema.ts"
 import { normalize, search, searchReranked, type Hit, type SearchResult } from "./search.ts"
@@ -24,7 +24,8 @@ import { snippet } from "./text.ts"
 import { archiveSegment, captureTurnSignals } from "./capture.ts"
 import { describeExpansion, entitiesOf, expand } from "./graph.ts"
 import { runMaintenance, verifyStore } from "./maintain.ts"
-import { buildFactsBlock, buildSnapshot, budgetFor, blockCoverage, contextNote, dedupeBullets, isHarnessMessage, isTrivial, shouldInject, wrap, type IndexSnapshot } from "./inject.ts"
+import { anchorVectors, closestAnchor, isContinuation } from "./anchors.ts"
+import { buildFactsBlock, buildSnapshot, budgetFor, blockCoverage, contextNote, dedupeBullets, isHarnessMessage, isTrivial, shouldInject, wrap, type IndexSnapshot, INJECT_ANCHOR } from "./inject.ts"
 
 export interface MemoryOptions {
   /** Каталог стора (в нём лежит memory.db). По умолчанию ~/.local/share/opencode/memory */
@@ -86,6 +87,13 @@ export default Plugin.define({
     const snapshots = new Map<string, IndexSnapshot>()
     // Уже вставленные блоки: тот же текст второй раз не платим.
     const injectedBlocks = new Set<string>()
+    // Уже показанные факты по сессии. Блок остаётся в истории постоянным
+    // system-сообщением, поэтому повторная вставка того же факта — чистая
+    // плата за токены. Замер 2026-12-06: 39 из 252 фактов (15 %) вставлялись
+    // в одной сессии повторно, в длинной физической — 20 %.
+    // Сбрасывается на компакции: после неё старые system-сообщения исключены
+    // из транскрипта, и факт снова может понадобиться.
+    const injectedFacts = new Map<string, Set<string>>()
     const JOURNAL_LIMIT = 4 * 1024 * 1024
 
     /** Короткий хеш текста блока: дедуп по содержимому, а не по длине. */
@@ -169,7 +177,7 @@ export default Plugin.define({
      * гасим только на этот запрос, иначе один длинный промпт отключил бы
      * семантику для всех следующих коротких вопросов.
      */
-    async function find(query: string, limit: number): Promise<SearchResult & { rerank?: { top: number | null; second: number | null; fallback: boolean } }> {
+    async function find(query: string, limit: number): Promise<SearchResult & { rerank?: { top: number | null; second: number | null; fallback: boolean; scores: { id: string; score: number }[] } }> {
       const handle = await ensureDb()
       const lexical = search(handle, query, limit)
       const cached = vectors(handle, signatureOf(handle))
@@ -284,25 +292,93 @@ export default Plugin.define({
             if (!text || isTrivial(text) || isHarnessMessage(text)) return
             if (!event.sessionID) return
 
+            const terms = normalize(text)
             // Ни одного содержательного термина («Что?», «….») — искать нечего,
             // и плотный канал не должен подсовывать «ближайшее».
-            if (normalize(text).length === 0) {
+            if (terms.length === 0) {
               journal({ at: new Date().toISOString(), session: event.sessionID.slice(0, 16), prompt: text.length, terms: 0, inject: false, reason: "no_terms", chars: 0 })
               return
             }
 
             const handle = await ensureDb()
             const budget = budgetFor(undefined)
+
+            // Красный крест: пустая реплика («делай», «продолжай», «что
+            // происходит») не получает память независимо от оценок поиска.
+            // Эмбеддинг запроса всё равно нужен поиску, поэтому проверка идёт
+            // первой и переиспользует кэш — отдельного сетевого вызова нет.
+            if (INJECT_ANCHOR > 0) {
+              try {
+                const cached = vectors(handle, signatureOf(handle))
+                const anchors = cached ? await anchorVectors() : null
+                if (cached && anchors) {
+                  const query = await embedQuery(text)
+                  if (query) {
+                    const near = closestAnchor(query, cached.mean, anchors)
+                    if (isContinuation(near.score, INJECT_ANCHOR)) {
+                      journal({
+                        at: new Date().toISOString(),
+                        session: event.sessionID.slice(0, 16),
+                        prompt: text.length,
+                        terms: terms.length,
+                        termsList: terms,
+                        inject: false,
+                        reason: "continuation",
+                        anchor: Number(near.score.toFixed(3)),
+                        anchorPhrase: near.phrase,
+                        chars: 0,
+                      })
+                      return
+                    }
+                  }
+                }
+              } catch (error) {
+                // Без векторов крест не работает — это осознанный fail-open.
+                ctx.app.log?.("warn", "memory: anchor check skipped", String(error))
+              }
+            }
+
             const found = await find(text, 6)
             const block = buildFactsBlock(found.hits, found.terms, budget.facts)
             if (!block.text) return
 
-            // Гейт: пустая лексика, слабая оценка и повтор уже вставленного
-            // блока — три случая, когда контекст не нужен. Решение принимается
-            // по числам, которые поиск уже посчитал, и стоит ноль.
-            const coverage = blockCoverage(found.terms, block.text)
-            const top = found.rerank && !found.rerank.fallback ? found.rerank.top : null
-            const hash = hashText(block.text)
+            // Дедуп на уровне фактов: блок не повторяет то, что уже лежит в
+            // истории этой сессии. Гейт судит по СВЕЖИМ фактам: иначе лучший
+            // повторный факт протаскивал бы слабый блок, а сам в контекст уже
+            // не попадёт.
+            const sessionFacts = injectedFacts.get(event.sessionID) ?? new Set<string>()
+            if (!injectedFacts.has(event.sessionID)) {
+              if (injectedFacts.size > 200) {
+                const oldest = injectedFacts.keys().next().value
+                if (oldest !== undefined) injectedFacts.delete(oldest)
+              }
+              injectedFacts.set(event.sessionID, sessionFacts)
+            }
+            const fresh = found.hits.filter((hit) => !sessionFacts.has(hit.id))
+            if (fresh.length === 0) {
+              journal({
+                at: new Date().toISOString(),
+                session: event.sessionID.slice(0, 16),
+                prompt: text.length,
+                terms: found.terms.length,
+                termsList: found.terms,
+                inject: false,
+                reason: "duplicate_facts",
+                chars: block.text.length,
+                ids: found.hits.map((hit) => hit.id),
+              })
+              return
+            }
+            const freshBlock = fresh.length === found.hits.length ? block : buildFactsBlock(fresh, found.terms, budget.facts)
+
+            // Гейт: слабая оценка и повтор уже вставленного блока — случаи,
+            // когда контекст не нужен. Числа поиск уже посчитал, гейт стоит ноль.
+            const coverage = blockCoverage(found.terms, freshBlock.text)
+            const scoreOf = new Map((found.rerank?.scores ?? []).map((row) => [row.id, row.score]))
+            const top = found.rerank && !found.rerank.fallback
+              ? Math.max(0, ...fresh.map((hit) => scoreOf.get(hit.id) ?? 0))
+              : null
+            const hash = hashText(freshBlock.text)
             const dupKey = `${event.sessionID}\u0000${hash}`
             const duplicate = injectedBlocks.has(dupKey)
             const inject = !duplicate && shouldInject({ topScore: top, coverageRatio: coverage })
@@ -311,12 +387,15 @@ export default Plugin.define({
               session: event.sessionID.slice(0, 16),
               prompt: text.length,
               terms: found.terms.length,
+              termsList: found.terms,
               coverage: Number(coverage.toFixed(2)),
               top: top === null ? null : Number(top.toFixed(4)),
               second: found.rerank?.second == null ? null : Number(found.rerank.second.toFixed(4)),
               duplicate,
-              chars: block.text.length,
-              ids: found.hits.map((hit) => hit.id),
+              dropped: found.hits.length - fresh.length,
+              chars: freshBlock.text.length,
+              ids: freshBlock.ids,
+              scores: Object.fromEntries(found.hits.map((hit) => [hit.id, scoreOf.get(hit.id) ?? null])),
             }
             if (!inject) {
               journal({ ...entry, inject: false, reason: duplicate ? "duplicate" : "weak" })
@@ -324,13 +403,14 @@ export default Plugin.define({
             }
             if (injectedBlocks.size > 2000) injectedBlocks.clear()
             injectedBlocks.add(dupKey)
+            for (const hit of fresh) sessionFacts.add(hit.id)
             journal({ ...entry, inject: true, reason: "ok" })
 
             const key = memoryKey()
             await ctx.session.instructions.entry.put({
               sessionID: event.sessionID,
               key,
-              value: contextNote(block.text),
+              value: contextNote(freshBlock.text),
             })
 
             // Рабочий набор: старые ключи убираем, но их сообщения остаются в
@@ -650,6 +730,13 @@ export default Plugin.define({
         // уже не восстановить, а платформенный индекс хранит только сводку.
         await ctx.session.hook("compaction", async (event) => {
           try {
+            // После компакции старые system-сообщения исключены из транскрипта:
+            // факт, который «уже был», снова может понадобиться. Сбрасываем
+            // дедуп этой сессии, остальные не трогаем.
+            injectedFacts.delete(event.sessionID)
+            for (const key of injectedBlocks) {
+              if (key.startsWith(`${event.sessionID}\u0000`)) injectedBlocks.delete(key)
+            }
             const handle = await ensureDb()
             const result = archiveSegment(handle, event.sessionID, event.messages, "compaction")
             if (result.written) {
