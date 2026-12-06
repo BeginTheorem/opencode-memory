@@ -18,6 +18,7 @@
 
 import type { Db } from "./db.ts"
 import { snippet } from "./text.ts"
+import { stemRu } from "./stem.ts"
 
 export interface InjectBudget {
   total: number
@@ -233,23 +234,80 @@ export function shouldInject(input: GateInput): boolean {
 }
 
 /**
- * Доля терминов запроса, встречающихся в тексте блока. Ровно та же логика,
- * что у `coverage` в search.ts: точное совпадение или префикс для терминов от
- * 4 букв. Считается по готовому тексту блока, а не по отдельным фактам: в
- * контекст уезжает именно он.
+ * Доля терминов запроса, встречающихся в ОДНОМ тексте, по стемам Snowball-ru.
+ *
+ * Раньше покрытие считалось префиксом от 4 букв по СКЛЕЙКЕ шести фактов.
+ * Отсюда два дефекта, снятых замером 2026-12-06:
+ *
+ *  - «боль» (4 буквы) находила «больших» — живой промах про «головную боль»
+ *    держался именно на этом;
+ *  - два слова из разных фактов давали «блок покрыт на 40 %», хотя ни один
+ *    факт не покрывал и трети.
+ *
+ * Стеммер разводит `бол` и `больш`, а счёт по факту убирает химеру.
+ */
+export function factCoverage(terms: string[], text: string): number {
+  if (terms.length === 0) return 0
+  // Стемы короче трёх букв не считаем: «ук» из «Уки?» совпадает с «УК»
+  // (Арсагера), «де» — с половиной корпуса. Это не морфология, а шум.
+  const usable = terms.map((term) => stemRu(term)).filter((stem) => stem.length >= 3)
+  if (usable.length === 0) return 0
+  const stems = new Set<string>()
+  for (const token of text.toLowerCase().replace(/ё/g, "е").match(/[\p{L}\p{N}_-]+/gu) ?? []) {
+    stems.add(stemRu(token))
+  }
+  let matched = 0
+  for (const stem of usable) {
+    if (stems.has(stem)) matched++
+  }
+  return matched / usable.length
+}
+
+/**
+ * Покрытие блока = ЛУЧШИЙ факт, а не объединение.
+ *
+ * Блок размечен строками «- [id] …» (buildFactsBlock схлопывает переводы строк
+ * внутри факта, поэтому одна запись — ровно одна строка). Если разметки нет,
+ * текст считается одним фактом.
  */
 export function blockCoverage(terms: string[], text: string): number {
-  if (terms.length === 0) return 0
-  const lowered = text.toLowerCase().replace(/ё/g, "е")
-  const tokens = new Set(lowered.match(/[\p{L}\p{N}_-]+/gu) ?? [])
-  let matched = 0
-  for (const term of terms) {
-    for (const token of tokens) {
-      if (token === term || (term.length >= 4 && token.startsWith(term))) {
-        matched++
-        break
-      }
-    }
+  const lines = text.split("\n").filter((line) => line.startsWith("- ["))
+  if (lines.length === 0) return factCoverage(terms, text)
+  let best = 0
+  for (const line of lines) {
+    const body = line.replace(/^- \[[^\]]*\]\s*/, "")
+    const score = factCoverage(terms, body)
+    if (score > best) best = score
   }
-  return matched / terms.length
+  return best
+}
+
+/**
+ * Покрытие, взвешенное IDF корпуса. Экспериментальный режим (MEMORY_IDF=1):
+ * «наша» и «исчезла» не должны весить одинаково, а однословный запрос не
+ * должен получать бесплатные 100 % за одно совпадение.
+ *
+ * По умолчанию выключено: порог 0.4 подобран на невзвешенном покрытии, и
+ * менять шкалу без замера нельзя.
+ */
+export const INJECT_IDF = process.env.MEMORY_IDF === "1"
+
+export function idfCoverage(terms: string[], text: string, df: Map<string, number>, n: number): number {
+  if (terms.length === 0 || n <= 0) return 0
+  const usable = terms.map((term) => stemRu(term)).filter((stem) => stem.length >= 3)
+  if (usable.length === 0) return 0
+  const stems = new Set<string>()
+  for (const token of text.toLowerCase().replace(/ё/g, "е").match(/[\p{L}\p{N}_-]+/gu) ?? []) {
+    stems.add(stemRu(token))
+  }
+  const cap = Math.log((n + 1) / 2)
+  const weight = (stem: string) => Math.min(cap, Math.log((n + 1) / ((df.get(stem) ?? 0) + 1)))
+  let matched = 0
+  let total = 0
+  for (const stem of usable) {
+    const w = weight(stem)
+    total += w
+    if (stems.has(stem)) matched += w
+  }
+  return total > 0 ? matched / total : 0
 }

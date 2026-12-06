@@ -25,7 +25,7 @@ import { archiveSegment, captureTurnSignals } from "./capture.ts"
 import { describeExpansion, entitiesOf, expand } from "./graph.ts"
 import { runMaintenance, verifyStore } from "./maintain.ts"
 import { anchorVectors, closestAnchor, isContinuation } from "./anchors.ts"
-import { buildFactsBlock, buildSnapshot, budgetFor, blockCoverage, contextNote, dedupeBullets, isHarnessMessage, isTrivial, shouldInject, wrap, type IndexSnapshot, INJECT_ANCHOR } from "./inject.ts"
+import { buildFactsBlock, buildSnapshot, budgetFor, contextNote, dedupeBullets, factCoverage, idfCoverage, isHarnessMessage, isTrivial, shouldInject, wrap, type IndexSnapshot, INJECT_ANCHOR, INJECT_IDF, INJECT_TOP } from "./inject.ts"
 
 export interface MemoryOptions {
   /** Каталог стора (в нём лежит memory.db). По умолчанию ~/.local/share/opencode/memory */
@@ -127,6 +127,55 @@ export default Plugin.define({
     async function ensureDb(): Promise<Db> {
       if (!db) db = await openMemory(root)
       return db
+    }
+
+    /**
+     * Проект текущей локации — для мягкого приора в отборе фактов.
+     *
+     * Правило владельца: память одна на все сессии, проектных фильтров нет.
+     * Поэтому это НЕ фильтр и не открывалка гейта, а перевес в пределах одного
+     * слота: факт с меткой текущего проекта поднимается выше почти равного.
+     * Домашний каталог пропускаем: его basename — имя пользователя, и он
+     * встречается в путях половины корпуса.
+     */
+    const project = (() => {
+      try {
+        const dir = (ctx.location as { directory?: string } | undefined)?.directory
+        if (!dir) return null
+        if (path.resolve(dir) === path.resolve(os.homedir())) return null
+        const base = path.basename(dir).toLowerCase()
+        return base.length >= 5 ? base : null
+      } catch {
+        return null
+      }
+    })()
+
+    function projectBoost(hit: Hit): number {
+      if (!project) return 0
+      return hit.labels.toLowerCase().includes(project) ? 0.03 : 0
+    }
+
+    /**
+     * df по стемам корпуса — только для экспериментального IDF-режима
+     * (MEMORY_IDF=1). Считается один раз на состояние базы: 6,7 тыс. строк,
+     * десятки миллисекунд; в горячем пути дальше только Map.
+     */
+    let idfCache: { signature: string; df: Map<string, number>; n: number } | null = null
+    function corpusStats(handle: Db, signature: string) {
+      if (!INJECT_IDF) return null
+      if (idfCache && idfCache.signature === signature) return idfCache
+      const rows = handle.all<{ body_stem: string }>("SELECT body_stem FROM facts WHERE status = 'active'")
+      const df = new Map<string, number>()
+      for (const row of rows) {
+        const seen = new Set<string>()
+        for (const token of row.body_stem.toLowerCase().match(/[\p{L}\p{N}_-]+/gu) ?? []) {
+          if (seen.has(token)) continue
+          seen.add(token)
+          df.set(token, (df.get(token) ?? 0) + 1)
+        }
+      }
+      idfCache = { signature, df, n: rows.length }
+      return idfCache
     }
 
     /**
@@ -339,13 +388,10 @@ export default Plugin.define({
             }
 
             const found = await find(text, 6)
-            const block = buildFactsBlock(found.hits, found.terms, budget.facts)
-            if (!block.text) return
+            if (found.hits.length === 0) return
 
             // Дедуп на уровне фактов: блок не повторяет то, что уже лежит в
-            // истории этой сессии. Гейт судит по СВЕЖИМ фактам: иначе лучший
-            // повторный факт протаскивал бы слабый блок, а сам в контекст уже
-            // не попадёт.
+            // истории этой сессии.
             const sessionFacts = injectedFacts.get(event.sessionID) ?? new Set<string>()
             if (!injectedFacts.has(event.sessionID)) {
               if (injectedFacts.size > 200) {
@@ -364,47 +410,78 @@ export default Plugin.define({
                 termsList: found.terms,
                 inject: false,
                 reason: "duplicate_facts",
-                chars: block.text.length,
+                chars: 0,
                 ids: found.hits.map((hit) => hit.id),
               })
               return
             }
-            const freshBlock = fresh.length === found.hits.length ? block : buildFactsBlock(fresh, found.terms, budget.facts)
 
-            // Гейт: слабая оценка и повтор уже вставленного блока — случаи,
-            // когда контекст не нужен. Числа поиск уже посчитал, гейт стоит ноль.
-            const coverage = blockCoverage(found.terms, freshBlock.text)
+            // Оценки и покрытие считаются по СВЕЖИМ фактам. Покрытие —
+            // пофактовое (лучший факт), а не по склейке: иначе два общих слова
+            // из разных фактов дают «блок покрыт», не покрывая ни одного.
+            const stats = corpusStats(handle, signatureOf(handle))
             const scoreOf = new Map((found.rerank?.scores ?? []).map((row) => [row.id, row.score]))
             const top = found.rerank && !found.rerank.fallback
               ? Math.max(0, ...fresh.map((hit) => scoreOf.get(hit.id) ?? 0))
               : null
+            const perFact = fresh.map((hit) =>
+              stats ? idfCoverage(found.terms, hit.body, stats.df, stats.n) : factCoverage(found.terms, hit.body),
+            )
+            let bestIndex = 0
+            for (let i = 1; i < perFact.length; i++) {
+              if ((perFact[i] ?? 0) > (perFact[bestIndex] ?? 0)) bestIndex = i
+            }
+            const coverage = perFact[bestIndex] ?? 0
+            const neural = top !== null && top >= INJECT_TOP
+            const rescue = !neural && shouldInject({ topScore: top, coverageRatio: coverage })
+
+            // Спасение покрытием — ровно ОДИН факт: если гейт открылся только
+            // лексикой, нет никаких оснований тащить пять соседей. Замер
+            // 2026-12-06: это сокращает ущерб ложного срабатывания в шесть раз.
+            let chosen = fresh
+            if (rescue) {
+              chosen = [fresh[bestIndex]!]
+            } else if (neural && project) {
+              // Мягкий приор: метка текущего проекта — перевес в пределах слота,
+              // гейт он не открывает (гейт смотрит на top без бонуса).
+              chosen = [...fresh].sort(
+                (a, b) =>
+                  (scoreOf.get(b.id) ?? 0) + projectBoost(b) - ((scoreOf.get(a.id) ?? 0) + projectBoost(a)),
+              )
+            }
+            const freshBlock = buildFactsBlock(chosen, found.terms, budget.facts)
+            if (!freshBlock.text) return
+
             const hash = hashText(freshBlock.text)
             const dupKey = `${event.sessionID}\u0000${hash}`
             const duplicate = injectedBlocks.has(dupKey)
-            const inject = !duplicate && shouldInject({ topScore: top, coverageRatio: coverage })
+            const mode = duplicate ? "duplicate" : neural ? "neural" : rescue ? "rescue" : "weak"
+            const inject = mode === "neural" || mode === "rescue"
             const entry = {
               at: new Date().toISOString(),
               session: event.sessionID.slice(0, 16),
               prompt: text.length,
               terms: found.terms.length,
               termsList: found.terms,
+              mode,
               coverage: Number(coverage.toFixed(2)),
               top: top === null ? null : Number(top.toFixed(4)),
               second: found.rerank?.second == null ? null : Number(found.rerank.second.toFixed(4)),
-              duplicate,
               dropped: found.hits.length - fresh.length,
+              facts: chosen.length,
+              project: project !== null && chosen.some((hit) => projectBoost(hit) > 0) ? project : null,
               chars: freshBlock.text.length,
               ids: freshBlock.ids,
               scores: Object.fromEntries(found.hits.map((hit) => [hit.id, scoreOf.get(hit.id) ?? null])),
             }
             if (!inject) {
-              journal({ ...entry, inject: false, reason: duplicate ? "duplicate" : "weak" })
+              journal({ ...entry, inject: false, reason: mode })
               return
             }
             if (injectedBlocks.size > 2000) injectedBlocks.clear()
             injectedBlocks.add(dupKey)
-            for (const hit of fresh) sessionFacts.add(hit.id)
-            journal({ ...entry, inject: true, reason: "ok" })
+            for (const hit of chosen) sessionFacts.add(hit.id)
+            journal({ ...entry, inject: true, reason: mode })
 
             const key = memoryKey()
             await ctx.session.instructions.entry.put({
