@@ -59,7 +59,8 @@ export function isTrivial(text: string): boolean {
  * Сообщения харнесса приходят как user-роль с XML-тегом. Это не запрос
  * владельца, и искать по ним память бессмысленно.
  */
-const HARNESS = /^\s*<(background-result|system-update|conversation-checkpoint|task-notification)\b/i
+const HARNESS =
+  /^\s*<(background-result|system-update|conversation-checkpoint|task-notification)\b|^\s*You are a subagent\b/i
 
 export function isHarnessMessage(text: string): boolean {
   return HARNESS.test(text)
