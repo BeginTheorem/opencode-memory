@@ -441,13 +441,26 @@ export default Plugin.define({
             let chosen = fresh
             if (rescue) {
               chosen = [fresh[bestIndex]!]
-            } else if (neural && project) {
-              // Мягкий приор: метка текущего проекта — перевес в пределах слота,
-              // гейт он не открывает (гейт смотрит на top без бонуса).
-              chosen = [...fresh].sort(
-                (a, b) =>
-                  (scoreOf.get(b.id) ?? 0) + projectBoost(b) - ((scoreOf.get(a.id) ?? 0) + projectBoost(a)),
-              )
+            } else if (neural) {
+              if (project) {
+                // Мягкий приор: метка текущего проекта — перевес в пределах слота,
+                // гейт он не открывает (гейт смотрит на top без бонуса).
+                chosen = [...fresh].sort(
+                  (a, b) =>
+                    (scoreOf.get(b.id) ?? 0) + projectBoost(b) - ((scoreOf.get(a.id) ?? 0) + projectBoost(a)),
+                )
+              }
+              // В нижней зоне оценки (top < MEMORY_LOW_TOP) блок сужается до
+              // MEMORY_LOW_FACTS фактов. Это ограничивает ущерб «мусора с
+              // паспортом», не отсекая его ценой пропуска. Замер 07.12 на
+              // реплее 150 вопросов: −10 % символов; ручная проверка 11
+              // урезанных блоков — лучший факт релевантен в 10 из 11.
+              // 0 выключает потолок.
+              const lowFacts = Number(process.env.MEMORY_LOW_FACTS ?? 3)
+              const lowTop = Number(process.env.MEMORY_LOW_TOP || 0.2)
+              if (lowFacts > 0 && top !== null && top < lowTop && chosen.length > lowFacts) {
+                chosen = chosen.slice(0, lowFacts)
+              }
             }
             const freshBlock = buildFactsBlock(chosen, found.terms, budget.facts)
             if (!freshBlock.text) return
