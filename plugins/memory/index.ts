@@ -450,13 +450,19 @@ export default Plugin.define({
                     (scoreOf.get(b.id) ?? 0) + projectBoost(b) - ((scoreOf.get(a.id) ?? 0) + projectBoost(a)),
                 )
               }
-              // В нижней зоне оценки (top < MEMORY_LOW_TOP) блок сужается до
-              // MEMORY_LOW_FACTS фактов. Это ограничивает ущерб «мусора с
-              // паспортом», не отсекая его ценой пропуска. Замер 07.12 на
-              // реплее 150 вопросов: −10 % символов; ручная проверка 11
-              // урезанных блоков — лучший факт релевантен в 10 из 11.
-              // 0 выключает потолок.
-              const lowFacts = Number(process.env.MEMORY_LOW_FACTS ?? 3)
+              // Отбор фактов по абсолютной оценке, а не «первые три»: замер
+              // 07.12 на 430 парах «вопрос × факт» (пофактовая метка decider)
+              // дал precision 0.669 / recall 0.866 против 0.605 / 0.700
+              // у потолка трёх — при том же объёме. Порог 0.10 мягче 0.12:
+              // точность та же в пределах шума, полнота выше.
+              const factMin = Number(process.env.MEMORY_FACT_MIN ?? 0.1)
+              if (factMin > 0) {
+                const kept = chosen.filter((hit) => (scoreOf.get(hit.id) ?? 0) >= factMin)
+                if (kept.length > 0) chosen = kept
+              }
+              // Страховочный потолок для нижней зоны: по умолчанию выключен,
+              // оставлен для сравнения (MEMORY_LOW_FACTS=3).
+              const lowFacts = Number(process.env.MEMORY_LOW_FACTS ?? 0)
               const lowTop = Number(process.env.MEMORY_LOW_TOP || 0.2)
               if (lowFacts > 0 && top !== null && top < lowTop && chosen.length > lowFacts) {
                 chosen = chosen.slice(0, lowFacts)
