@@ -21,30 +21,18 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { openMemory } from "../plugins/memory/schema.ts"
+import { providerKey } from "../plugins/memory/auth.ts"
 import { centerVectors, embedQuery, loadVectors } from "../plugins/memory/embeddings.ts"
 import { normalize, searchHybrid } from "../plugins/memory/search.ts"
 import { stemRu } from "../plugins/memory/stem.ts"
 
 const STORE = path.join(os.homedir(), ".local", "share", "opencode", "memory")
-const KEY_FILE = path.join(os.homedir(), ".local", "share", "opencode", "auth.json")
 const CANDIDATES = Number(process.env.RERANK_CANDIDATES ?? 20)
 const SETS = (process.env.RERANK_SET ?? "C").split(",")
 const RUN_ALL = process.env.RERANK_ALL === "1"
 
-const KEY = (() => {
-  const find = (value: unknown, depth = 0): string | null => {
-    if (depth > 4 || value === null || typeof value !== "object") return null
-    for (const inner of Object.values(value as Record<string, unknown>)) {
-      if (typeof inner === "string" && inner.startsWith("sk-")) return inner
-      const found = find(inner, depth + 1)
-      if (found) return found
-    }
-    return null
-  }
-  const key = find(JSON.parse(fs.readFileSync(KEY_FILE, "utf8")))
-  if (!key) throw new Error("ключ OpenRouter не найден")
-  return key
-})()
+const KEY = await providerKey()
+if (!KEY) throw new Error("ключ провайдера не найден: в credential нет подключённой интеграции")
 
 const MODELS = (process.env.RERANK_MODELS ?? "cohere/rerank-5-fast,voyageai/rerank-3-lite").split(",")
 

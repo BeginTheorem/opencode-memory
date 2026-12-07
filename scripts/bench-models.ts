@@ -20,6 +20,7 @@ import path from "node:path"
 import { checkpoint, type Db } from "../plugins/memory/db.ts"
 import { centerVectors, cosine, loadVectors, toBlob } from "../plugins/memory/embeddings.ts"
 import { openMemory } from "../plugins/memory/schema.ts"
+import { providerKey } from "../plugins/memory/auth.ts"
 import { normalize, search, searchHybrid } from "../plugins/memory/search.ts"
 import { stemRu } from "../plugins/memory/stem.ts"
 
@@ -32,21 +33,8 @@ const PREFIX = prefixArg === -1 ? "none" : process.argv[prefixArg + 1] ?? "none"
 const CONCURRENCY = Number(process.env.MEMORY_EMBED_CONCURRENCY ?? 6)
 const BATCH = Number(process.env.MEMORY_EMBED_BATCH ?? 48)
 
-const KEY = (() => {
-  const file = path.join(os.homedir(), ".local", "share", "opencode", "auth.json")
-  const find = (value: unknown, depth = 0): string | null => {
-    if (depth > 4 || value === null || typeof value !== "object") return null
-    for (const inner of Object.values(value as Record<string, unknown>)) {
-      if (typeof inner === "string" && inner.startsWith("sk-")) return inner
-      const found = find(inner, depth + 1)
-      if (found) return found
-    }
-    return null
-  }
-  const key = find(JSON.parse(fs.readFileSync(file, "utf8")))
-  if (!key) throw new Error("ключ OpenRouter не найден")
-  return key
-})()
+const KEY = await providerKey()
+if (!KEY) throw new Error("ключ провайдера не найден: в credential нет подключённой интеграции")
 
 const DOC_PREFIX = PREFIX === "e5" ? "passage: " : ""
 const QUERY_PREFIX = PREFIX === "e5" ? "query: " : PREFIX === "qwen" ? "Instruct: Найди факт, отвечающий на вопрос\nQuery: " : ""

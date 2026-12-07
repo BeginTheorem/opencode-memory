@@ -16,9 +16,7 @@
  * от внешнего сервиса.
  */
 
-import fs from "node:fs"
-import os from "node:os"
-import path from "node:path"
+import { providerKey } from "./auth.ts"
 import { clipDocument, clipQuery } from "./query.ts"
 
 export const RERANK_MODEL = process.env.MEMORY_RERANK_MODEL || "cohere/rerank-5-fast"
@@ -30,34 +28,10 @@ export const RERANK_CANDIDATES = Number(process.env.MEMORY_RERANK_CANDIDATES || 
 /** Таймаут: не задерживаем ответ владельцу дольше этого. */
 const TIMEOUT_MS = Number(process.env.MEMORY_RERANK_TIMEOUT || 2500)
 
-function keyFile(): string {
-  return process.env.MEMORY_EMBED_KEY_FILE
-    || path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share"), "opencode", "auth.json")
-}
-
 /**
- * Ключ OpenRouter читается из файла авторизации OpenCode и нигде не печатается.
- * Кэшируется: реранк идёт на каждый вопрос, читать файл каждый раз незачем.
+ * Ключ приходит из auth.ts: база OpenCode (credential), не legacy auth.json.
+ * Кэш живёт внутри auth.ts (60 с), поэтому смена ключа подхватывается без рестарта.
  */
-let cachedKey: string | null | undefined
-function apiKey(): string | null {
-  if (cachedKey !== undefined) return cachedKey
-  try {
-    const find = (value: unknown, depth = 0): string | null => {
-      if (depth > 4 || value === null || typeof value !== "object") return null
-      for (const inner of Object.values(value as Record<string, unknown>)) {
-        if (typeof inner === "string" && inner.startsWith("sk-")) return inner
-        const found = find(inner, depth + 1)
-        if (found) return found
-      }
-      return null
-    }
-    cachedKey = find(JSON.parse(fs.readFileSync(keyFile(), "utf8")))
-  } catch {
-    cachedKey = null
-  }
-  return cachedKey
-}
 
 export interface RerankInput {
   id: string
@@ -96,7 +70,7 @@ export async function rerank(query: string, candidates: RerankInput[], queryText
   })
 
   if (!RERANK_ENABLED || candidates.length < 2) return fallback()
-  const key = apiKey()
+  const key = await providerKey()
   if (!key) return fallback()
 
   try {

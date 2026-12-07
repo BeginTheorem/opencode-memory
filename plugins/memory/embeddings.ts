@@ -14,10 +14,8 @@
  *    у bge-m3 1024d, и косинус считается в четыре раза быстрее.
  */
 
-import fs from "node:fs"
-import os from "node:os"
-import path from "node:path"
 import type { Db } from "./db.ts"
+import { providerKey } from "./auth.ts"
 import { clipDocument, queryChunks } from "./query.ts"
 
 export type Provider = "local" | "openrouter"
@@ -48,29 +46,9 @@ export const MODEL_NAME = MODEL
 export const PROVIDER_NAME = PROVIDER
 
 /**
- * Ключ читается из файла авторизации OpenCode и нигде не печатается.
- * Путь можно переопределить переменной окружения.
+ * Ключ берётся из базы OpenCode (`credential`), а не из legacy auth.json:
+ * см. auth.ts — файл не обновляется после `/connect`, и ключ в нём устаревает.
  */
-function apiKey(): string | null {
-  const file = process.env.MEMORY_EMBED_KEY_FILE
-    || path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share"), "opencode", "auth.json")
-  try {
-    const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as unknown
-    const find = (value: unknown, depth = 0): string | null => {
-      if (depth > 4 || value === null || typeof value !== "object") return null
-      for (const inner of Object.values(value as Record<string, unknown>)) {
-        if (typeof inner === "string" && inner.startsWith("sk-")) return inner
-        const found = find(inner, depth + 1)
-        if (found) return found
-      }
-      return null
-    }
-    return find(parsed)
-  } catch {
-    return null
-  }
-}
-
 /**
  * Префиксы — часть контракта модели, а не украшение:
  *   gemma-embed-2   документ "title: none | text: ", запрос "task: search result | query: "
@@ -113,7 +91,7 @@ async function post(url: string, body: unknown, timeoutMs: number): Promise<unkn
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   const headers: Record<string, string> = { "Content-Type": "application/json" }
   if (PROVIDER === "openrouter") {
-    const key = apiKey()
+    const key = await providerKey()
     if (!key) throw new Error("embedding key not found")
     headers.Authorization = `Bearer ${key}`
   }
