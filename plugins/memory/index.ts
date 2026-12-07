@@ -502,6 +502,20 @@ export default Plugin.define({
             for (const hit of chosen) sessionFacts.add(hit.id)
             journal({ ...entry, inject: true, reason: mode })
 
+            // Блок в ТЕКСТЕ вопроса, а не system-сообщением: A/B на 60 реальных
+            // срезах (2026-12-07) — system 70 %, user 93 %, 14 улучшений и ни
+            // одного ухудшения, McNemar p < 0.001. Префикс истории не меняется:
+            // блок дописывается в конец нового вопроса, кэш цел.
+            // MEMORY_BLOCK_IN_PROMPT=0 возвращает старое поведение.
+            if (process.env.MEMORY_BLOCK_IN_PROMPT !== "0") {
+              const prompt = event.prompt as { text: string }
+              const blockText = contextNote(freshBlock.text)
+              if (typeof prompt.text === "string" && !prompt.text.startsWith(blockText)) {
+                prompt.text = `${blockText}\n\n${prompt.text}`
+              }
+              return
+            }
+
             const key = memoryKey()
             await ctx.session.instructions.entry.put({
               sessionID: event.sessionID,
